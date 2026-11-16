@@ -121,36 +121,8 @@ export default {
             }
         }
 
-        // --- ENDPOINT: Direct URL NZB Relay (/relay-url) ---
-        if (url.pathname === "/relay-url" && request.method === "POST") {
-            try {
-                const bodyJson = await request.json();
-                const { downloadUrl, metadata } = bodyJson;
-                const torboxApiKey = (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "") || bodyJson.torboxApiKey || env.TORBOX_API_KEY;
-
-                if (!downloadUrl || !torboxApiKey) {
-                    return jsonResponse({ error: "Missing downloadUrl or torboxApiKey" }, 400, corsHeaders);
-                }
-
-                const nzbRes = await fetch(downloadUrl, {
-                    headers: {
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                        "Accept": "*/*"
-                    }
-                });
-
-                if (!nzbRes.ok) {
-                    return jsonResponse({ error: `Failed to fetch NZB (${nzbRes.status})` }, 502, corsHeaders);
-                }
-
-                const fullNzb = await nzbRes.arrayBuffer();
-                return await forwardNzbToTorBox(fullNzb, metadata, torboxApiKey.trim(), corsHeaders);
-            } catch (err) {
-                return jsonResponse({ error: err.message || String(err) }, 500, corsHeaders);
-            }
-        }
-
         // --- ENDPOINT: Chunked Upload Relay (/upload-chunk) ---
+        // NZBs are downloaded exclusively on the Nuvio app device and uploaded here in chunks.
         if (url.pathname === "/upload-chunk" && request.method === "POST") {
             try {
                 const sessionId = request.headers.get("X-Session-Id");
@@ -267,7 +239,7 @@ export default {
             const redirectMode = url.searchParams.get('redirect') === 'true';
 
             if (!tmdbId && !title) {
-                return jsonResponse({ status: 'Nuvio TorBox Master Worker Ready', endpoints: ['status', 'delete', 'relay-url', 'upload-chunk', 'tmdb=...'] }, 200, corsHeaders);
+                return jsonResponse({ status: 'Nuvio TorBox Master Worker Ready', endpoints: ['status', 'delete', 'upload-chunk', 'tmdb=...'] }, 200, corsHeaders);
             }
 
             if (!env.TORBOX_API_KEY) {
@@ -541,7 +513,7 @@ async function forwardNzbToTorBox(fullNzb, meta, torboxApiKey, corsHeaders) {
     // It self-heals on retry, but the client-side retries fire only a few ms apart
     // (postChunk: 300*attempt, round: 1000*round), so they all land inside the SAME
     // short TorBox outage window and fail together. We therefore retry HERE — the one
-    // place both /upload-chunk and /relay-url converge — with a small backoff so
+    // place /upload-chunk converges — with a small backoff so
     // consecutive attempts are spread across the outage.
     //
     // Retry policy: ONLY transient failures are retried (network errors / timeouts, or
