@@ -34,6 +34,77 @@ export default {
 
         const url = new URL(request.url);
 
+        // --- ENDPOINT: Direct URL Relay (/relay-url) ------------------------
+        // PRIMARY path for queueing. The client sends ONLY the signed download URL
+        // and metadata; THIS worker fetches the complete NZB server-side (zero device
+        // memory, zero Nuvio ~1 MB buffer cap) and forwards the full, un-truncated
+        // file to TorBox. This is the method that reliably works and is why the old
+        // client never produced partial (≈35 min) downloads: large NZBs were never
+        // truncated because they never touched the Nuvio webview's capped buffer.
+        if (url.pathname === "/relay-url" && request.method === "POST") {
+            try {
+                let bodyJson = {};
+                try { bodyJson = await request.json(); } catch (_) { bodyJson = {}; }
+                const downloadUrl = (bodyJson && bodyJson.downloadUrl) || "";
+                const metadata = (bodyJson && bodyJson.metadata) || {};
+                // KEY PRECEDENCE — mirror the proven /upload-chunk path (line 223) so the
+                // relay behaves identically to the chunked method it replaces:
+                //   1. env.TORBOX_API_KEY  (Cloudflare secret — the real TorBox key, always correct)
+                //   2. body.torboxApiKey   (explicit override)
+                //   3. Authorization header
+                // We deliberately do NOT trust the Authorization header first: the Nuvio client
+                // sends its Treasure Maps key there, which is NOT a valid TorBox key and would
+                // shadow the env secret with a wrong key (the chunked path never hits this
+                // because postChunk omits the header and resolves to env.TORBOX_API_KEY).
+                const torboxApiKey =
+                    env.TORBOX_API_KEY ||
+                    (bodyJson && bodyJson.torboxApiKey) ||
+                    (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "") ||
+                    "";
+
+                if (!downloadUrl) {
+                    return jsonResponse({ error: "Missing downloadUrl" }, 400, corsHeaders);
+                }
+                if (!torboxApiKey) {
+                    return jsonResponse({ error: "Missing TorBox API Key" }, 400, corsHeaders);
+                }
+
+                // Fetch the COMPLETE NZB on the worker — no device buffer limits here.
+                const nzbRes = await fetch(downloadUrl, {
+                    headers: {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Accept": "*/*"
+                    }
+                });
+                if (!nzbRes.ok) {
+                    return jsonResponse({ error: `Failed to fetch NZB (${nzbRes.status})` }, 502, corsHeaders);
+                }
+                const fullNzb = new Uint8Array(await nzbRes.arrayBuffer());
+                if (fullNzb.length === 0) {
+                    return jsonResponse({ error: "Empty NZB body from provider" }, 502, corsHeaders);
+                }
+
+                // Safety net only: if the provider itself served a truncated file, close
+                // the XML so TorBox at least accepts a valid (partial) file rather than 500.
+                let nzbToSend = fullNzb;
+                let nzbRepair = { repaired: false, reason: "skip" };
+                try {
+                    nzbRepair = repairTruncatedNzb(fullNzb);
+                    nzbToSend = nzbRepair.bytes;
+                } catch (_) {
+                    nzbRepair = { repaired: false, reason: "repair_error" };
+                    nzbToSend = fullNzb;
+                }
+                try {
+                    console.log(`[relay-url] forwarding to TorBox fetchedBytes=${fullNzb.length} repaired=${nzbRepair.repaired} repairReason=${nzbRepair.reason} sendBytes=${nzbToSend.length} file=${metadata && metadata.fileName || "?"}`);
+                } catch (_) { /* never let logging break the request */ }
+
+                return await forwardNzbToTorBox(nzbToSend, metadata, torboxApiKey.trim(), corsHeaders);
+            } catch (err) {
+                return jsonResponse({ error: err.message || String(err) }, 500, corsHeaders);
+            }
+        }
+
         // --- ENDPOINT: Status Check & Update for Coordinator (/status) ---
         if (url.pathname === "/status" && request.method === "POST") {
             try {
@@ -159,7 +230,14 @@ export default {
                 if (!session.resolving && session.received >= totalChunks) {
                     session.resolving = true;
                     const meta = session.metadata || {};
-                    const torboxApiKey = (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "") || meta.torboxApiKey || env.TORBOX_API_KEY;
+                    // Consistent with /relay-url: prefer the worker secret. The Nuvio client
+                    // sends its Treasure Maps key in the Authorization header, which is NOT a
+                    // valid TorBox key, so the header must NOT take precedence here.
+                    const torboxApiKey =
+                        env.TORBOX_API_KEY ||
+                        meta.torboxApiKey ||
+                        (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "") ||
+                        "";
                 
                     if (!torboxApiKey) {
                         sessions.delete(sessionId);

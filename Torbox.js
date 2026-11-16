@@ -428,13 +428,61 @@ function queueNzbToTorBoxFromDevice(downloadUrl, releaseTitle, apiKey, metadata 
 
     if (!cleanWorkerUrl) throw new Error("Worker URL is not configured.");
 
-    // The device downloads the NZB file, then uploads it to the worker in
-    // chunks. The worker holds the TorBox API key and forwards the full file
-    // to TorBox — only the NZB bytes are sent over the wire, never the URL.
-    // The body is read defensively so this works whether the Nuvio runtime
-    // exposes a Web ReadableStream, arrayBuffer(), or text().
-    // On a Tizen TV, uploadNzbToWorker() automatically switches to the
-    // Tizen-compatible method (small, strictly sequential chunks).
+    // --- STRATEGY 1 (PRIMARY): Direct Worker Relay via URL --------------------
+    // Send ONLY the signed download URL to the worker. The worker fetches the
+    // COMPLETE NZB server-side — zero device memory, zero Nuvio ~1 MB buffer cap
+    // — and forwards the full, un-truncated file to TorBox. This is the proven
+    // method (the old client's working path) and is why it never produced the
+    // "video stops at ~35 min with no error" symptom: large NZBs were never
+    // truncated because they never passed through the Nuvio webview's capped
+    // buffer.
+    try {
+      const relayRes = yield fetch(`${cleanWorkerUrl}/relay-url`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ downloadUrl, torboxApiKey: apiKey, metadata })
+      });
+
+      if (relayRes.ok) {
+        let relayJson = null;
+        try { relayJson = yield relayRes.json(); } catch (_) { relayJson = null; }
+        if (relayJson) {
+          // The worker surfaces TorBox's machine code in `torboxCode` (e.g. "DUPLICATE_ITEM")
+          // and the human message in `error` — check both so duplicates are recognized
+          // here instead of falling through to the chunked path (where they'd fail again).
+          const relayErrText = [relayJson.error, relayJson.code, relayJson.torboxCode, relayJson.detail]
+            .filter(Boolean)
+            .map((v) => String(v))
+            .join(" ");
+          if (/DUPLICATE_ITEM/i.test(relayErrText)) return { duplicate: true, response: relayJson };
+          if (relayJson.success === false) {
+            throw new Error(`TorBox relay rejected: ${relayJson.detail || relayJson.error || JSON.stringify(relayJson)}`);
+          }
+          return relayJson;
+        }
+      }
+
+      // Non-OK relay response — surface the worker's detail for diagnostics, then
+      // fall through to the chunked fallback below (covers old workers without
+      // /relay-url or transient relay-only failures).
+      const relayDetail = yield relayRes.text();
+      console.warn(`[TreasureMaps] /relay-url returned HTTP ${relayRes.status}${relayDetail ? ` — ${relayDetail}` : ""}. Falling back to chunked device upload.`);
+    } catch (relayErr) {
+      // NOTE: a throw above (e.g. success===false) will propagate here too — that's
+      // intentional only for network-level failures; a definitive rejection is
+      // re-thrown directly by the block above. Distinguish by message.
+      if (relayErr && /TorBox relay rejected/.test(relayErr.message || "")) throw relayErr;
+      console.warn(`[TreasureMaps] /relay-url failed, falling back to chunked device upload: ${relayErr && (relayErr.message || relayErr)}`);
+    }
+
+    // --- STRATEGY 2 (FALLBACK): Device reads NZB + chunked upload --------------
+    // Only reached when /relay-url is unavailable. On Nuvio the response body is
+    // capped at ~1 MB, so large NZBs truncate here and the worker repairs the XML —
+    // which is exactly the partial-download risk, so this path is best-effort.
+    // On a Tizen TV, uploadNzbToWorker() switches to the Tizen-safe method.
     const nzbResponse = yield fetch(downloadUrl, { headers: DEFAULT_HEADERS });
     if (!nzbResponse.ok) {
       throw new Error(`Failed to fetch NZB file from provider (${nzbResponse.status})`);
