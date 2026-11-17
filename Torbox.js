@@ -661,8 +661,11 @@ function pickCandidateReleases(results, languageMode = "de_first") {
 // field ("ready" | "downloading" | "not_found"). We never have to rely on
 // 404/502 error codes, which Nuvio TVs surface as opaque fetch failures.
 
-function workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode) {
-  return `${cleanWorkerUrl}/?tmdb=${tmdbId}&s=${season || ""}&e=${episode || ""}&redirect=false`;
+function workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, title) {
+  // Send the media title too: TorBox release names do NOT carry the TMDB id, so
+  // the worker must be able to match by title as well as by TMDB id.
+  const titleParam = title ? `&title=${encodeURIComponent(title)}` : "";
+  return `${cleanWorkerUrl}/?tmdb=${tmdbId}&s=${season || ""}&e=${episode || ""}&redirect=false${titleParam}`;
 }
 
 function makeReadyStream(json) {
@@ -677,12 +680,12 @@ function makeReadyStream(json) {
   }];
 }
 
-function pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, maxAttempts, delayMs) {
+function pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, maxAttempts, delayMs, title) {
   return __async(this, null, function* () {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (attempt > 0) yield waitMs(delayMs);
       try {
-        const res = yield fetch(workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode));
+        const res = yield fetch(workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, title));
         if (res.ok) {
           const json = yield res.json();
           if (json && json.status === "ready" && json.stream_url) {
@@ -692,6 +695,24 @@ function pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, maxAttempts
       } catch (_) {}
     }
     return null;
+  });
+}
+
+// Resolve the human-readable media name from TMDb. Nuvio only passes us
+// (tmdbId, mediaType, season, episode), but TorBox stores releases under their
+// scene name (e.g. "Show.Name.S01E01.1080p") which has NO TMDb id. Sending this
+// title lets the worker match the already-queued release by name instead of
+// failing to find it and forcing a duplicate upload.
+function resolveMediaTitle(tmdbId, mediaType, settings) {
+  return __async(this, null, function* () {
+    if (!tmdbId || !settings || !settings.tmdbApiKey) return "";
+    try {
+      const url = `https://api.themoviedb.org/3/${mediaType}/${tmdbId}?api_key=${settings.tmdbApiKey}&language=en-US`;
+      const info = yield fetchJson(url).catch(() => ({}));
+      return (info && (info.name || info.title || info.original_name || info.original_title)) || "";
+    } catch (_) {
+      return "";
+    }
   });
 }
 
@@ -707,10 +728,14 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
       return [];
     }
 
+    // Resolve the media title (best-effort) so the Worker can match the TorBox
+    // release by name — release names do not carry the TMDB id.
+    const mediaTitle = yield resolveMediaTitle(tmdbId, mediaType, settings);
+
     // 1. Check Worker for existing ready streams (status protocol: ready / downloading / not_found)
     let localJson = null;
     try {
-      const res = yield fetch(workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode));
+      const res = yield fetch(workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, mediaTitle));
       if (res.ok) {
         localJson = yield res.json();
       }
@@ -725,17 +750,35 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
     }
 
     // 2. Already queued on TorBox (Worker reports "downloading") → the NZB was
-    //    uploaded before and TorBox is still processing. Poll patiently instead
-    //    of re-uploading the same NZB (Tizen TVs are slower to report readiness).
+    //    uploaded before and TorBox is still processing. Poll patiently, and if it
+    //    does not become ready in time, return the "Downloading" placeholder INSTEAD
+    //    of re-uploading. Re-uploading the same NZB would create a duplicate job in
+    //    the TorBox queue — so this path NEVER calls queueNzbToTorBoxFromDevice.
     if (localStatus === "downloading") {
-      console.log(`[TreasureMaps] Worker reports download in progress (${localJson.file_name || localJson.release_name || "queued"}) — polling for readiness.`);
+      console.log(`[TreasureMaps] Already queued on TorBox (${localJson.file_name || localJson.release_name || "queued"}) — polling; will NOT re-upload.`);
       const isTizen = isTizenRuntime();
-      const readyStream = yield pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, isTizen ? 8 : 6, isTizen ? 2500 : 2000);
+      const readyStream = yield pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, isTizen ? 8 : 6, isTizen ? 2500 : 2000, mediaTitle);
       if (readyStream) {
         return readyStream;
       }
-      // Still not ready — fall through to (re-)queue below so the user always
-      // gets the same "Downloading" placeholder flow as before.
+      // Still processing: build the same "Downloading 0%" placeholder as the fresh
+      // upload path (a read-only TreasureMaps lookup, only to obtain a valid
+      // provider URL). No upload is sent — TorBox is already handling this episode.
+      const searchData = yield searchTreasureMaps(tmdbId, mediaType, season, episode, settings);
+      const candidates = pickCandidateReleases((searchData && searchData.results) || [], settings.languageMode);
+      const chosen = (candidates && candidates.length) ? candidates[0] : null;
+      const label = (chosen && chosen.releaseTitle) || localJson.file_name || localJson.release_name || "queued";
+      const placeholderUrl = (chosen && chosen.downloadUrl) || localJson.stream_url || localJson.streamUrl || "";
+      console.log(`[TreasureMaps] Still processing on TorBox — skipping upload, returning Downloading placeholder.`);
+      return [{
+        name: `TorBox · Downloading 0% · ${label}`,
+        title: `TorBox · [0%] · ${label}`,
+        url: placeholderUrl,
+        quality: "Downloading (0%)",
+        headers: STREAM_HEADERS,
+        description: "Already in TorBox queue (not re-uploaded). Processing...",
+        provider: "treasuremaps"
+      }];
     }
 
     // 3. Not found locally, search TreasureMaps and upload the single best NZB via Worker (exactly once)
@@ -764,7 +807,7 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
         // Briefly poll the Worker (read-only) to see if the file is already ready to stream.
         // Tizen TVs are slower to report readiness — use more, longer polls (matches the old Tizen method).
         const isTizen = isTizenRuntime();
-        const readyStream = yield pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, isTizen ? 4 : 3, isTizen ? 2000 : 1500);
+        const readyStream = yield pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, isTizen ? 4 : 3, isTizen ? 2000 : 1500, mediaTitle);
         if (readyStream) {
           return readyStream;
         }

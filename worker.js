@@ -339,6 +339,24 @@ export default {
                     match = findMatchingFile(torrentResult.list, 'torrents', searchParams);
                 }
 
+                // No streamable (video-file) match — but is this exact episode already
+                // queued in TorBox with its files not populated yet? Report it as
+                // "downloading" (NOT "not_found") so the client waits instead of
+                // re-uploading the same NZB (which would create a duplicate job).
+                if (!match) {
+                    const queued = findQueuedMatch(usenetResult.list, 'usenet', searchParams)
+                        || findQueuedMatch(torrentResult.list, 'torrents', searchParams);
+                    if (queued) {
+                        return jsonResponse({
+                            status: 'downloading',
+                            source: queued.type,
+                            release_name: queued.itemName,
+                            file_name: queued.fileName,
+                            reason: 'queued_in_torbox'
+                        }, 200, corsHeaders);
+                    }
+                }
+
                 if (!match) {
                     // Status protocol: expected states always come back as 200 with a
                     // `status` field, so clients can parse the body instead of
@@ -438,9 +456,11 @@ function findMatchingFile(items, type, { tmdbId, title, season, episode }) {
         if (!item.files || !item.files.length) continue;
 
         const itemNameNormalized = normalize(item.name || '');
-        const matchesItem = tmdbRegex
-            ? (tmdbRegex.test(item.name) || (item.slug && tmdbRegex.test(item.slug)))
-            : cleanTitle && itemNameNormalized.includes(cleanTitle);
+        // Match by TMDB id OR title — release names usually carry the scene
+        // title but NOT the TMDb id, so either signal should identify the item.
+        const matchesTmdb = tmdbRegex && (tmdbRegex.test(item.name) || (item.slug && tmdbRegex.test(item.slug)));
+        const matchesTitle = cleanTitle && itemNameNormalized.includes(cleanTitle);
+        const matchesItem = matchesTmdb || matchesTitle;
 
         if (!matchesItem) continue;
 
@@ -484,6 +504,40 @@ function findMatchingFile(items, type, { tmdbId, title, season, episode }) {
         }
     }
 
+    return null;
+}
+
+// Match an episode that is already QUEUED in TorBox but has no streamable video file
+// yet (files not populated). The root handler uses this to report "downloading"
+// instead of "not_found" so the client does not re-upload the same NZB.
+function findQueuedMatch(items, type, { tmdbId, title, season, episode }) {
+    if (!items || !items.length) return null;
+    const tmdbRegex = tmdbId ? new RegExp('\\b' + escapeRegex(tmdbId) + '\\b', 'i') : null;
+    const cleanTitle = title ? normalize(title) : null;
+    let epRegex = null;
+    if (season && episode) {
+        const sNum = Number(season);
+        const ePad = String(episode).padStart(2, '0');
+        epRegex = new RegExp(`(s0?${sNum}e${ePad}\\b|${sNum}x${ePad}\\b)`, 'i');
+    }
+    const failedWords = ['failed', 'error', 'dead', 'bad', 'rejected'];
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item || item.id == null) continue;
+        const name = item.name || item.title || '';
+        const matchesTmdb = tmdbRegex && (tmdbRegex.test(name) || (item.slug && tmdbRegex.test(item.slug)));
+        const matchesTitle = cleanTitle && normalize(name).includes(cleanTitle);
+        const matchesItem = matchesTmdb || matchesTitle;
+        if (!matchesItem) continue;
+        if (epRegex) {
+            const inName = epRegex.test(name);
+            const inFiles = (item.files || []).some(f => epRegex.test(f.name) || epRegex.test(f.short_name || ''));
+            if (!inName && !inFiles) continue;
+        }
+        const state = String(item.download_state || item.status || '').toLowerCase();
+        if (failedWords.some(w => state.includes(w))) continue;
+        return { type: type, itemId: item.id, itemName: name, fileId: 0, fileName: name, queued: true };
+    }
     return null;
 }
 
@@ -550,16 +604,44 @@ function repairTruncatedNzb(nzbBytes) {
     return { bytes: Buffer.from(repairedText, "utf8"), repaired: true, reason };
 }
 
+// Parse a runtime-provided season/episode value into a non-negative integer.
+// Accepts numbers and numeric strings (including "0"); returns null for empty,
+// missing or invalid values so we never emit a garbage tag like "S0E0".
+function toEpisodeNumber(value) {
+    if (value === null || value === undefined || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
 async function forwardNzbToTorBox(fullNzb, meta, torboxApiKey, corsHeaders) {
     const tmdbId = meta && meta.tmdbId ? String(meta.tmdbId) : "media";
 
-    // Append the "S##E##" tag whenever a valid season + episode pair is present.
-    // Season/episode only ever exist for episodes (movies never carry them), so the
-    // naming no longer depends on the exact "mediaType" string the runtime sends —
-    // this is what caused the tag to be silently dropped before.
-    const hasSeasonEpisode = !!(meta && meta.season != null && meta.episode != null);
+    // ------------------------------------------------------------------
+    // TorBox title: ALWAYS starts with the TMDb ID, and for episodes with
+    // " S##E##" right after it, e.g.
+    //     tmdb-1399 S01E02.Show.Name.1080p.nzb   (episode)
+    //     tmdb-603.The.Shawshank.Redemption.nzb  (movie)
+    // The tag is derived from meta.season/meta.episode; when the runtime
+    // omits them for an episode we recover the pair from the release title
+    // ("S01E02", "1x02", ...) so the title still starts with id + S/E.
+    // ------------------------------------------------------------------
+    let season = toEpisodeNumber(meta && meta.season);
+    let episode = toEpisodeNumber(meta && meta.episode);
+
+    if (season === null || episode === null) {
+        const releaseStr = String((meta && meta.releaseTitle) || "");
+        const titleMatch =
+            releaseStr.match(/\bS(\d{1,2})[ ._-]?E(\d{1,3})\b/i) ||
+            releaseStr.match(/\b(\d{1,2})x(\d{1,3})\b/i);
+        if (titleMatch) {
+            if (season === null) season = parseInt(titleMatch[1], 10);
+            if (episode === null) episode = parseInt(titleMatch[2], 10);
+        }
+    }
+
+    const hasSeasonEpisode = season !== null && episode !== null;
     const episodeTag = hasSeasonEpisode
-        ? ` S${String(meta.season).padStart(2, '0')}E${String(meta.episode).padStart(2, '0')}`
+        ? ` S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
         : "";
     const cleanRelease = ((meta && meta.releaseTitle) || "release")
         .replace(/[\/\\?%*:|"<>\[\]]/g, " ")
