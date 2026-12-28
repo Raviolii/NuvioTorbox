@@ -1,15 +1,5 @@
 /**
- * TorBox Lookup Only – Minimized & Clean
- * - Queries the Cloudflare Worker for ready/downloading TorBox streams.
- * - Optional TMDB API Key lets the worker match scene titles when TMDB IDs aren't in item names.
- * - Configured via onSettings().
- *
- * Key resolution order:
- *   1. In-code overrides below (CODE_* constants) – if you fill them in, they win.
- *   2. onSettings() values (TMDB API Key / Worker URL).
- *
- * NOTE: This file is for GitHub – keep the CODE_* constants EMPTY by default.
- * Fill them in only in your private/local copy if you want them to override settings.
+ * TorBox Lookup Scraper for Nuvio (NZB & TreasureMaps removed)
  */
 var __defProp = Object.defineProperty;
 var __getOwnPropSymbols = Object.getOwnPropertySymbols;
@@ -48,7 +38,6 @@ var __async = (__this, __arguments, generator) => {
   });
 };
 
-// ─── In-code overrides (OPTIONAL) ─────────────────────────────────────────────
 const CODE_TMDB_API_KEY = "";
 const CODE_WORKER_URL = "";
 
@@ -67,6 +56,10 @@ if (typeof globalThis !== "undefined") {
 var DEFAULT_HEADERS = {
   "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   "Accept": "application/json,text/plain,*/*"
+};
+
+var STREAM_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 };
 
 function getSettings() {
@@ -88,35 +81,60 @@ function fetchJson(url, headers = {}) {
   });
 }
 
-function workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, title) {
-  const titleParam = title ? `&title=${encodeURIComponent(title)}` : "";
-  return `${cleanWorkerUrl}/?tmdb=${encodeURIComponent(tmdbId || "")}&s=${encodeURIComponent(season || "")}&e=${encodeURIComponent(episode || "")}&redirect=false${titleParam}`;
-}
-
-function makeReadyStream(json) {
-  const label = json.file_name || json.release_name || "Stream";
-  return [{
-    name: `TorBox · ${label}`,
-    title: `TorBox · ${label}`,
-    url: json.stream_url,
-    quality: "Cached",
-    headers: DEFAULT_HEADERS,
-    description: `Ready to play from TorBox (${json.source || "library"})`,
-    provider: "torbox-library"
-  }];
-}
-
 function resolveMediaTitle(tmdbId, mediaType, settings) {
   return __async(this, null, function* () {
     if (!tmdbId || !settings || !settings.tmdbApiKey) return "";
+    const type = mediaType === "series" ? "tv" : mediaType;
     try {
-      const url = `https://api.themoviedb.org/3/${mediaType}/${tmdbId}?api_key=${encodeURIComponent(settings.tmdbApiKey)}&language=en-US`;
+      const url = `https://api.themoviedb.org/3/${type}/${encodeURIComponent(tmdbId)}?api_key=${encodeURIComponent(settings.tmdbApiKey)}&language=en-US`;
       const info = yield fetchJson(url).catch(() => ({}));
       return (info && (info.name || info.title || info.original_name || info.original_title)) || "";
     } catch (_) {
       return "";
     }
   });
+}
+
+function workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, title) {
+  const params = new URLSearchParams();
+  if (tmdbId) params.set("tmdb", String(tmdbId));
+  if (season != null && season !== "") params.set("s", String(season));
+  if (episode != null && episode !== "") params.set("e", String(episode));
+  if (title) params.set("title", String(title));
+  params.set("redirect", "false");
+  return `${cleanWorkerUrl}/?${params.toString()}`;
+}
+
+function buildStreamObject(json, cleanWorkerUrl, tmdbId, mediaType, season, episode, title) {
+  const label = json.file_name || json.release_name || "TorBox Stream";
+  const directUrl = json.stream_url || "";
+  const redirectParams = new URLSearchParams();
+  if (tmdbId) redirectParams.set("tmdb", String(tmdbId));
+  if (season != null && season !== "") redirectParams.set("s", String(season));
+  if (episode != null && episode !== "") redirectParams.set("e", String(episode));
+  if (title) redirectParams.set("title", String(title));
+  redirectParams.set("redirect", "true");
+
+  const finalUrl = directUrl || `${cleanWorkerUrl}/?${redirectParams.toString()}`;
+  const lower = label.toLowerCase();
+  const quality = lower.includes("2160p") || lower.includes("4k")
+    ? "2160p"
+    : lower.includes("1080p")
+      ? "1080p"
+      : lower.includes("720p")
+        ? "720p"
+        : "Cached";
+
+  return {
+    id: `torbox-${json.source || "lib"}-${tmdbId || "item"}-${season || 0}-${episode || 0}`,
+    name: `TorBox · ${label}`,
+    title: `TorBox · ${label}`,
+    url: finalUrl,
+    quality,
+    headers: STREAM_HEADERS,
+    description: `TorBox (${json.source || "library"})`,
+    provider: "torbox"
+  };
 }
 
 function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) {
@@ -132,27 +150,23 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
     }
 
     const mediaTitle = yield resolveMediaTitle(tmdbId, mediaType, settings);
+    const lookupUrl = workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, mediaTitle);
 
-    let localJson = null;
+    let data = null;
     try {
-      const res = yield fetch(workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, mediaTitle));
-      if (res.ok) {
-        localJson = yield res.json();
-      }
+      const res = yield fetch(lookupUrl, { headers: DEFAULT_HEADERS });
+      if (!res.ok) return [];
+      data = yield res.json();
     } catch (err) {
-      console.warn(`[TorBox] Worker lookup failed: ${err.message || err}`);
+      console.warn(`[TorBox] Worker lookup failed: ${err && (err.message || err)}`);
       return [];
     }
 
-    if (localJson && localJson.status === "ready" && localJson.stream_url) {
-      return makeReadyStream(localJson);
+    if (!data || data.status !== "ready" || (!data.stream_url && !cleanWorkerUrl)) {
+      return [];
     }
 
-    if (localJson && localJson.status === "downloading") {
-      console.log(`[TorBox] Already queued (${localJson.file_name || localJson.release_name || "downloading"}).`);
-    }
-
-    return [];
+    return [buildStreamObject(data, cleanWorkerUrl, tmdbId, mediaType, season, episode, mediaTitle)];
   });
 }
 
@@ -164,20 +178,20 @@ function getSearchResults(tmdbId, mediaType = "movie", season = null, episode = 
 
 function onSettings() {
   return [
-    { type: "header", label: "TorBox Worker Configuration" },
+    { type: "header", label: "TorBox Worker Lookup" },
     {
       type: "text",
       key: "workerUrl",
-      label: "TorBox Worker URL",
+      label: "Worker URL",
       placeholder: "https://your-worker.workers.dev",
-      description: "Cloudflare Worker URL that checks your TorBox library."
+      description: "Cloudflare Worker URL that checks TorBox Usenet/Torrents and returns stream_url."
     },
     {
       type: "text",
       key: "tmdbApiKey",
       label: "TMDB API Key (Optional)",
       placeholder: "Enter TMDB API key",
-      description: "Optional title lookup so the worker can match scene names without TMDB IDs."
+      description: "Optional title resolution so the worker can match scene names without TMDB IDs."
     }
   ];
 }
