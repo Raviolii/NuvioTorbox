@@ -1,11 +1,11 @@
 /**
- * TorBox – Minimized & Clean
- * - TMDB API Key, Worker integration, and Language mode.
+ * treasuremaps – Minimized & Clean
+ * - Treasure Maps API search, TMDB API Key, Worker integration, and Language mode.
  * - Configured via onSettings().
  *
  * Key resolution order:
  *   1. In-code overrides below (CODE_* constants) – if you fill them in, they win.
- *   2. onSettings() values (TMDB API Key / Worker URL).
+ *   2. onSettings() values (TMDB API Key / Treasure Maps API Key / Worker URL).
  *
  * NOTE: This file is for GitHub – keep the CODE_* constants EMPTY by default.
  * Fill them in only in your private/local copy if you want them to override settings.
@@ -51,18 +51,19 @@ var __async = (__this, __arguments, generator) => {
 // If any of these are non-empty, they override the values from onSettings().
 // Keep them empty for the GitHub copy – then the onSettings values are used.
 const CODE_TMDB_API_KEY = "";
+const CODE_TREASUREMAPS_API_KEY = "";
 const CODE_WORKER_URL = "";
 
-var SCRAPER_ID = "torbox";
+var SCRAPER_ID = "treasuremaps";
 
 function __get_scraper_id() {
-  return "torbox";
+  return "treasuremaps";
 }
 
 if (typeof globalThis !== "undefined") {
   globalThis.__get_scraper_id = __get_scraper_id;
-  globalThis.__scraper_id = "torbox";
-  globalThis.SCRAPER_ID = "torbox";
+  globalThis.__scraper_id = "treasuremaps";
+  globalThis.SCRAPER_ID = "treasuremaps";
 }
 
 var DEFAULT_HEADERS = {
@@ -145,11 +146,62 @@ function getSettings() {
   };
   return {
     tmdbApiKey: clean(CODE_TMDB_API_KEY) || clean(settings.tmdbApiKey),
+    treasureMapsApiKey: clean(CODE_TREASUREMAPS_API_KEY) || clean(settings.treasureMapsApiKey),
     workerUrl: clean(CODE_WORKER_URL) || clean(settings.workerUrl),
     languageMode: clean(settings.languageMode) || "de_first",
     chunkSizeKB: toInt(settings.chunkSizeKB, 350),
     uploadConcurrency: toInt(settings.uploadConcurrency, 3)
   };
+}
+
+function extractQuality(title) {
+  if (!title) return "Unknown";
+  const t = title.toLowerCase();
+  const is4k = t.includes("2160p") || t.includes("4k") || t.includes("uhd");
+  const is1080p = t.includes("1080p");
+  const is720p = t.includes("720p");
+  const isRemux = t.includes("remux");
+  const isHdr = t.includes("hdr");
+  const isDv = t.includes("dv") || t.includes("dolby vision") || t.includes("dovi");
+
+  let base = is4k ? "2160p" : is1080p ? "1080p" : is720p ? "720p" : "";
+  if (!base) {
+    if (t.includes("web-dl") || t.includes("webdl")) base = "WEB-DL";
+    else if (t.includes("bluray") || t.includes("bdrip")) base = "BluRay";
+    else base = "Unknown";
+  }
+
+  const tags = [];
+  if (isDv) tags.push("DV");
+  if (isHdr) tags.push("HDR");
+  if (isRemux) tags.push("Remux");
+
+  return tags.length ? `${base} ${tags.join(" ")}` : base;
+}
+
+function getQualityScore(title) {
+  if (!title) return 0;
+  const n = title.toLowerCase();
+  let score = 0;
+
+  if (n.includes("2160p") || n.includes("4k") || n.includes("uhd")) score += 1000;
+  else if (n.includes("1080p")) score += 700;
+  else if (n.includes("720p")) score += 400;
+  else if (n.includes("480p")) score += 200;
+  else score += 100;
+
+  if (n.includes("remux")) score += 200;
+  else if (n.includes("bluray") || n.includes("bdrip")) score += 150;
+  else if (n.includes("web-dl") || n.includes("webdl")) score += 100;
+  else if (n.includes("webrip")) score += 80;
+  else if (n.includes("hdtv")) score += 50;
+
+  if (n.includes("dv") || n.includes("dolby vision") || n.includes("dovi")) score += 40;
+  if (n.includes("hdr10+") || n.includes("hdr")) score += 30;
+  if (n.includes("atmos") || n.includes("truehd") || n.includes("dts-hd") || n.includes("dts")) score += 20;
+  if (/\b(cam|tele-sync|telesync|hdcam|ts|tc|screener|scr)\b/i.test(n)) score -= 800;
+
+  return score;
 }
 
 function fetchJson(url, headers = {}) {
@@ -164,6 +216,19 @@ function fetchJson(url, headers = {}) {
 
 function readBodyAsBytes(response) {
   return __async(this, null, function* () {
+    // STRATEGY: read the FULL body by STREAMING it in chunks via the Web
+    // ReadableStream reader, accumulating each chunk into the complete file.
+    // This is what lets us download NZBs LARGER than Nuvio's ~1 MB single-buffer
+    // ceiling (1,048,576 bytes). A single response.arrayBuffer() call is capped at
+    // that ceiling inside Nuvio's webview, which silently truncated large NZBs
+    // mid-XML and made TorBox fail with a 500 (DOWNLOAD_SERVER_ERROR).
+    // The older, proven client did exactly this streamed read (OldTorbox.js:246-333).
+    //
+    // We still KEEP arrayBuffer()/text() as fallbacks: on iOS the cross-origin
+    // stream can yield 0 bytes (WebKit quirk), in which case arrayBuffer() is the
+    // best we can do for bodies up to the ~1 MB ceiling — and the worker's
+    // repairTruncatedNzb() turns even that into a valid (partial) download
+    // instead of a hard 500.
     if (response && response.body && typeof response.body.getReader === "function") {
       try {
         const reader = response.body.getReader();
@@ -184,9 +249,11 @@ function readBodyAsBytes(response) {
           for (const p of parts) { out.set(p, off); off += p.length; }
           return out;
         }
+        // Stream yielded 0 bytes (e.g. iOS cross-origin) — fall through to arrayBuffer.
       } catch (_) { /* fall through to the non-streaming fallbacks */ }
     }
 
+    // FALLBACK 1) Response.arrayBuffer() — reliable on iOS for bodies up to the ~1 MB ceiling.
     if (response && typeof response.arrayBuffer === "function") {
       try {
         const buf = yield response.arrayBuffer();
@@ -194,6 +261,7 @@ function readBodyAsBytes(response) {
       } catch (_) { /* fall through */ }
     }
 
+    // FALLBACK 2) Response.text() then UTF-8 encode (if arrayBuffer is unavailable/empty).
     if (response && typeof response.text === "function") {
       try {
         const txt = yield response.text();
@@ -201,6 +269,7 @@ function readBodyAsBytes(response) {
       } catch (_) { /* fall through */ }
     }
 
+    // FALLBACK 3) Body already materialized (Uint8Array / ArrayBuffer / Buffer / string).
     const b = response && response.body;
     if (b) {
       if (b instanceof Uint8Array && b.length > 0) return b;
@@ -267,19 +336,32 @@ function postChunk(cleanWorkerUrl, sessionId, index, totalChunks, slice, metaHea
 function uploadNzbToWorker(cleanWorkerUrl, nzbBytes, metadata, opts = {}) {
   return __async(this, null, function* () {
     const isTizen = isTizenRuntime();
+
+    // --- TIZEN TV METHOD (proven to work with Nuvio on Samsung Tizen) ---
+    // Tizen's webview is unreliable with parallel uploads and large buffers,
+    // so on a Tizen TV we force the working method: small (350 KB) chunks
+    // uploaded strictly one at a time, with a couple of extra retries.
+    // The true X-Total-Chunks is still sent on every chunk, which the worker
+    // needs to know when the complete file has arrived.
     const TIZEN_CHUNK_SIZE = 350 * 1024;
+    // Always send in 350 KB chunks — the size proven safe with Nuvio's webview.
     const chunkSize = Math.max(16 * 1024, isTizen ? TIZEN_CHUNK_SIZE : (opts.chunkSize || (350 * 1024)));
     const concurrency = Math.max(1, isTizen ? 1 : (opts.concurrency || 3));
     const maxRetries = isTizen ? (opts.maxRetries != null ? Math.max(opts.maxRetries, 3) : 3) : (opts.maxRetries != null ? opts.maxRetries : 2);
 
     if (isTizen) {
-      console.log("[TorBox] Tizen TV detected — using sequential 350KB chunk upload method.");
+      console.log("[TreasureMaps] Tizen TV detected — using sequential 350KB chunk upload method.");
     }
 
     const totalChunks = Math.max(1, Math.ceil(nzbBytes.length / chunkSize));
     const sessionId = `nuvio-stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const metaHeader = encodeURIComponent(JSON.stringify(metadata || {}));
 
+    // The Worker assembles the chunks and, when the final chunk arrives,
+    // forwards the full NZB to TorBox. That forwarding step can fail
+    // transiently (network blip, TorBox 5xx). In that case the Worker KEEPS
+    // its session, so we can simply resend the chunks (its chunk counting is
+    // idempotent) to re-trigger the forward. One full round per attempt.
     const MAX_ROUNDS = isTizen ? 3 : 2;
     let lastError = null;
 
@@ -307,6 +389,8 @@ function uploadNzbToWorker(cleanWorkerUrl, nzbBytes, metadata, opts = {}) {
           for (const r of batchResults) results.push(r);
         }
       } catch (err) {
+        // A chunk (usually the final one) kept failing — carry its detail
+        // (it contains the Worker's actual error, e.g. the TorBox response).
         roundError = err;
       }
 
@@ -325,7 +409,7 @@ function uploadNzbToWorker(cleanWorkerUrl, nzbBytes, metadata, opts = {}) {
       }
 
       if (round < MAX_ROUNDS - 1) {
-        console.log(`[TorBox] Upload round ${round + 1}/${MAX_ROUNDS} did not reach TorBox — resending chunks to retry the forward.`);
+        console.log(`[TreasureMaps] Upload round ${round + 1}/${MAX_ROUNDS} did not reach TorBox — resending chunks to retry the forward.`);
         yield waitMs(1000 * (round + 1));
       }
     }
@@ -344,20 +428,31 @@ function queueNzbToTorBoxFromDevice(downloadUrl, releaseTitle, apiKey, metadata 
 
     if (!cleanWorkerUrl) throw new Error("Worker URL is not configured.");
 
+    // --- STRATEGY 1 (PRIMARY): Direct Worker Relay via URL --------------------
+    // Send ONLY the signed download URL to the worker. The worker fetches the
+    // COMPLETE NZB server-side — zero device memory, zero Nuvio ~1 MB buffer cap
+    // — and forwards the full, un-truncated file to TorBox. This is the proven
+    // method (the old client's working path) and is why it never produced the
+    // "video stops at ~35 min with no error" symptom: large NZBs were never
+    // truncated because they never passed through the Nuvio webview's capped
+    // buffer.
     try {
-      const headers = { "Content-Type": "application/json" };
-      if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-
       const relayRes = yield fetch(`${cleanWorkerUrl}/relay-url`, {
         method: "POST",
-        headers,
-        body: JSON.stringify({ downloadUrl, torboxApiKey: apiKey || undefined, metadata })
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ downloadUrl, torboxApiKey: apiKey, metadata })
       });
 
       if (relayRes.ok) {
         let relayJson = null;
         try { relayJson = yield relayRes.json(); } catch (_) { relayJson = null; }
         if (relayJson) {
+          // The worker surfaces TorBox's machine code in `torboxCode` (e.g. "DUPLICATE_ITEM")
+          // and the human message in `error` — check both so duplicates are recognized
+          // here instead of falling through to the chunked path (where they'd fail again).
           const relayErrText = [relayJson.error, relayJson.code, relayJson.torboxCode, relayJson.detail]
             .filter(Boolean)
             .map((v) => String(v))
@@ -370,13 +465,24 @@ function queueNzbToTorBoxFromDevice(downloadUrl, releaseTitle, apiKey, metadata 
         }
       }
 
+      // Non-OK relay response — surface the worker's detail for diagnostics, then
+      // fall through to the chunked fallback below (covers old workers without
+      // /relay-url or transient relay-only failures).
       const relayDetail = yield relayRes.text();
-      console.warn(`[TorBox] /relay-url returned HTTP ${relayRes.status}${relayDetail ? ` — ${relayDetail}` : ""}. Falling back to chunked device upload.`);
+      console.warn(`[TreasureMaps] /relay-url returned HTTP ${relayRes.status}${relayDetail ? ` — ${relayDetail}` : ""}. Falling back to chunked device upload.`);
     } catch (relayErr) {
+      // NOTE: a throw above (e.g. success===false) will propagate here too — that's
+      // intentional only for network-level failures; a definitive rejection is
+      // re-thrown directly by the block above. Distinguish by message.
       if (relayErr && /TorBox relay rejected/.test(relayErr.message || "")) throw relayErr;
-      console.warn(`[TorBox] /relay-url failed, falling back to chunked device upload: ${relayErr && (relayErr.message || relayErr)}`);
+      console.warn(`[TreasureMaps] /relay-url failed, falling back to chunked device upload: ${relayErr && (relayErr.message || relayErr)}`);
     }
 
+    // --- STRATEGY 2 (FALLBACK): Device reads NZB + chunked upload --------------
+    // Only reached when /relay-url is unavailable. On Nuvio the response body is
+    // capped at ~1 MB, so large NZBs truncate here and the worker repairs the XML —
+    // which is exactly the partial-download risk, so this path is best-effort.
+    // On a Tizen TV, uploadNzbToWorker() switches to the Tizen-safe method.
     const nzbResponse = yield fetch(downloadUrl, { headers: DEFAULT_HEADERS });
     if (!nzbResponse.ok) {
       throw new Error(`Failed to fetch NZB file from provider (${nzbResponse.status})`);
@@ -394,7 +500,170 @@ function queueNzbToTorBoxFromDevice(downloadUrl, releaseTitle, apiKey, metadata 
   });
 }
 
+function isSeasonPack(title) {
+  if (!title) return false;
+  const leaf = (title || "").split("/").pop().toLowerCase();
+  if (/\b(complete|vollstaendig|ganze\s+staffel)\b/i.test(leaf)) return true;
+  if (/\b(season|staffel|s)\s*\d{1,2}\b/i.test(leaf) && !/\b[eE]\d{1,2}\b/i.test(leaf) && !/\bfolge\s*\d{1,2}\b/i.test(leaf) && !/\d{1,2}x\d{1,2}\b/i.test(leaf)) {
+    return true;
+  }
+  return false;
+}
+
+function extractSeasonEpisode(str) {
+  if (!str) return null;
+  const leaf = (str || "").split("/").pop();
+  let m = leaf.match(/[sS](\d{1,2})[eE](\d{1,2})(?:(?:-[eE]|-)(\d{1,2}))?/);
+  if (m) {
+    const season = parseInt(m[1], 10);
+    const epStart = parseInt(m[2], 10);
+    const epEnd = m[3] ? parseInt(m[3], 10) : epStart;
+    return { season, episode: epStart, epStart, epEnd };
+  }
+  m = leaf.match(/\b(\d{1,2})x(\d{1,2})\b/);
+  if (m) {
+    return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10), epStart: parseInt(m[2], 10), epEnd: parseInt(m[2], 10) };
+  }
+  m = leaf.match(/\b(?:staffel|season)\s*(\d{1,2})\b.*?\b(?:folge|episode)\s*(\d{1,2})\b/i);
+  if (m) {
+    return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10), epStart: parseInt(m[2], 10), epEnd: parseInt(m[2], 10) };
+  }
+  return null;
+}
+
+function isExactEpisode(title, season, episode) {
+  if (season == null || episode == null) return true;
+  const leaf = (title || "").split("/").pop();
+  if (isSeasonPack(leaf)) return false;
+  const se = extractSeasonEpisode(leaf);
+  if (!se) return false;
+  if (se.season !== season) return false;
+  return episode >= se.epStart && episode <= se.epEnd;
+}
+
+function isVideoMediaRelease(title, item = {}) {
+  if (!title) return false;
+  const t = title.toLowerCase();
+  if (/\b(xxx|porn|adult|sex)\b/i.test(t)) return false;
+  return /\b(2160p|1080p|720p|480p|uhd|bluray|web-dl|webdl|webrip|hdtv|x264|x265|hevc|remux|mkv|mp4)\b/i.test(t);
+}
+
+function matchesMediaTitle(releaseTitle, targetTitle, mediaType, releaseYear = null) {
+  if (!releaseTitle || !targetTitle) return false;
+  if (mediaType === "movie" && /\b[sS]\d{1,2}[eE]\d{1,2}\b/.test(releaseTitle)) return false;
+
+  const relClean = releaseTitle.toLowerCase().replace(/[\._\-]/g, " ");
+  const targetClean = targetTitle.toLowerCase().replace(/[:\-–—]/g, " ").replace(/[^\w\s]/g, " ").trim();
+  const targetWords = targetClean.split(/\s+/).filter(w => w.length > 1);
+  if (!targetWords.length) return false;
+
+  const relTokens = relClean.split(/\s+/).filter(Boolean);
+  let startIdx = 0;
+  if (targetWords[0] !== "the" && relTokens[0] === "the") startIdx = 1;
+  if (relTokens.length <= startIdx) return false;
+
+  for (let i = 0; i < targetWords.length; i++) {
+    if (relTokens[startIdx + i] !== targetWords[i]) return false;
+  }
+  return true;
+}
+
+function searchTreasureMaps(tmdbId, mediaType, season, episode, settings) {
+  return __async(this, null, function* () {
+    if (!tmdbId) return { results: [], titleHint: "" };
+
+    const infoApiUrl = `https://api.themoviedb.org/3/${mediaType}/${tmdbId}?api_key=${settings.tmdbApiKey}&language=en-US`;
+    const info = yield fetchJson(infoApiUrl).catch(() => ({}));
+    const titleHint = info.title || info.name || info.original_name || info.original_title || "";
+    const releaseYear = (info.release_date || info.first_air_date || "").slice(0, 4);
+
+    let items = [];
+    const v1Headers = { "X-API-Key": settings.treasureMapsApiKey, "Accept": "application/json" };
+
+    try {
+      if (mediaType === "tv" || mediaType === "series") {
+        const v1TvParams = new URLSearchParams({ tmdbid: String(tmdbId), extended: "true" });
+        if (season != null) v1TvParams.set("season", String(season));
+        if (episode != null) v1TvParams.set("ep", String(episode));
+
+        const v1TvRes = yield fetch(`https://treasure-maps.com/api/v1/tv?${v1TvParams.toString()}`, { headers: v1Headers });
+        if (v1TvRes.ok) {
+          const json = yield v1TvRes.json();
+          if (Array.isArray(json.items)) items = json.items;
+        }
+      } else {
+        const cleanMovieTitle = titleHint.replace(/[:]/g, " ").replace(/\s+/g, " ").trim();
+        const v1MovieParams = new URLSearchParams({ tmdbid: String(tmdbId), title: cleanMovieTitle || "movie", extended: "true" });
+        if (releaseYear) v1MovieParams.set("year", releaseYear);
+
+        const v1MovieRes = yield fetch(`https://treasure-maps.com/api/v1/movie?${v1MovieParams.toString()}`, { headers: v1Headers });
+        if (v1MovieRes.ok) {
+          const json = yield v1MovieRes.json();
+          if (Array.isArray(json.items)) items = json.items;
+        }
+      }
+    } catch (_) {}
+
+    if (!Array.isArray(items) || items.length === 0) return { results: [], titleHint };
+
+    const mapped = items
+      .map((item, index) => {
+        const rawTitle = item.title || `Result ${index + 1}`;
+        if (!isVideoMediaRelease(rawTitle, item)) return null;
+        if (!matchesMediaTitle(rawTitle, titleHint, mediaType, releaseYear)) return null;
+        if (!isExactEpisode(rawTitle, season, episode)) return null;
+
+        let downloadUrl = "";
+        if (item.guid && /^[a-f0-9]{32}$/i.test(item.guid)) {
+          downloadUrl = `https://file.treasure-maps.com/getnzb/${item.guid}?r=${settings.treasureMapsApiKey}`;
+        } else if (item.links && item.links.download) {
+          const dl = item.links.download;
+          downloadUrl = dl.startsWith("http") ? dl : `https://treasure-maps.com${dl}`;
+        } else {
+          downloadUrl = item.link || item.url || "";
+        }
+
+        const isGerman = (item.audio_languages && Array.isArray(item.audio_languages) && item.audio_languages.includes("German")) ||
+          /(german|ger|deutsch|deu|german\.dl|\.dl|\.de\b)/i.test(rawTitle);
+        const qualityScore = getQualityScore(rawTitle);
+        const formattedTitle = `[${mediaType === "movie" ? "Movie" : "TV"} - ${isGerman ? "DE" : "EN"}] ${rawTitle}`;
+
+        return {
+          id: `result-${index + 1}`,
+          name: formattedTitle,
+          title: formattedTitle,
+          downloadUrl,
+          releaseTitle: rawTitle,
+          quality: extractQuality(rawTitle),
+          provider: "treasuremaps",
+          headers: DEFAULT_HEADERS,
+          isGerman,
+          qualityScore
+        };
+      })
+      .filter(Boolean);
+
+    mapped.sort((a, b) => (a.isGerman !== b.isGerman ? (a.isGerman ? -1 : 1) : b.qualityScore - a.qualityScore));
+    return { results: mapped, titleHint };
+  });
+}
+
+function pickCandidateReleases(results, languageMode = "de_first") {
+  if (!results || !results.length) return [];
+  const germanReleases = results.filter(r => r.isGerman && r.downloadUrl);
+  if (languageMode === "de_only") return germanReleases;
+  const nonGermanReleases = results.filter(r => !r.isGerman && r.downloadUrl);
+  return [...germanReleases, ...nonGermanReleases];
+}
+
+// --- Worker "status protocol" helpers -------------------------------------
+// The Worker always answers the root lookup with HTTP 200 plus a `status`
+// field ("ready" | "downloading" | "not_found"). We never have to rely on
+// 404/502 error codes, which Nuvio TVs surface as opaque fetch failures.
+
 function workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, title) {
+  // Send the media title too: TorBox release names do NOT carry the TMDB id, so
+  // the worker must be able to match by title as well as by TMDB id.
   const titleParam = title ? `&title=${encodeURIComponent(title)}` : "";
   return `${cleanWorkerUrl}/?tmdb=${tmdbId}&s=${season || ""}&e=${episode || ""}&redirect=false${titleParam}`;
 }
@@ -429,6 +698,11 @@ function pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, maxAttempts
   });
 }
 
+// Resolve the human-readable media name from TMDb. Nuvio only passes us
+// (tmdbId, mediaType, season, episode), but TorBox stores releases under their
+// scene name (e.g. "Show.Name.S01E01.1080p") which has NO TMDb id. Sending this
+// title lets the worker match the already-queued release by name instead of
+// failing to find it and forcing a duplicate upload.
 function resolveMediaTitle(tmdbId, mediaType, settings) {
   return __async(this, null, function* () {
     if (!tmdbId || !settings || !settings.tmdbApiKey) return "";
@@ -450,12 +724,15 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
       : "";
 
     if (!cleanWorkerUrl) {
-      console.warn("[TorBox] Worker URL is not configured.");
+      console.warn("[TreasureMaps] Worker URL is not configured.");
       return [];
     }
 
+    // Resolve the media title (best-effort) so the Worker can match the TorBox
+    // release by name — release names do not carry the TMDB id.
     const mediaTitle = yield resolveMediaTitle(tmdbId, mediaType, settings);
 
+    // 1. Check Worker for existing ready streams (status protocol: ready / downloading / not_found)
     let localJson = null;
     try {
       const res = yield fetch(workerLookupUrl(cleanWorkerUrl, tmdbId, season, episode, mediaTitle));
@@ -463,7 +740,7 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
         localJson = yield res.json();
       }
     } catch (err) {
-      console.warn(`[TorBox] Worker local stream check failed: ${err.message || err}`);
+      console.warn(`[TreasureMaps] Worker local stream check failed: ${err.message || err}`);
     }
 
     const localStatus = (localJson && localJson.status) || null;
@@ -472,16 +749,27 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
       return makeReadyStream(localJson);
     }
 
+    // 2. Already queued on TorBox (Worker reports "downloading") → the NZB was
+    //    uploaded before and TorBox is still processing. Poll patiently, and if it
+    //    does not become ready in time, return the "Downloading" placeholder INSTEAD
+    //    of re-uploading. Re-uploading the same NZB would create a duplicate job in
+    //    the TorBox queue — so this path NEVER calls queueNzbToTorBoxFromDevice.
     if (localStatus === "downloading") {
-      console.log(`[TorBox] Already queued on TorBox (${localJson.file_name || localJson.release_name || "queued"}) — polling; will NOT re-upload.`);
+      console.log(`[TreasureMaps] Already queued on TorBox (${localJson.file_name || localJson.release_name || "queued"}) — polling; will NOT re-upload.`);
       const isTizen = isTizenRuntime();
       const readyStream = yield pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, isTizen ? 8 : 6, isTizen ? 2500 : 2000, mediaTitle);
       if (readyStream) {
         return readyStream;
       }
-      const label = localJson.file_name || localJson.release_name || "queued";
-      const placeholderUrl = localJson.stream_url || localJson.streamUrl || "";
-      console.log(`[TorBox] Still processing on TorBox — skipping upload, returning Downloading placeholder.`);
+      // Still processing: build the same "Downloading 0%" placeholder as the fresh
+      // upload path (a read-only TreasureMaps lookup, only to obtain a valid
+      // provider URL). No upload is sent — TorBox is already handling this episode.
+      const searchData = yield searchTreasureMaps(tmdbId, mediaType, season, episode, settings);
+      const candidates = pickCandidateReleases((searchData && searchData.results) || [], settings.languageMode);
+      const chosen = (candidates && candidates.length) ? candidates[0] : null;
+      const label = (chosen && chosen.releaseTitle) || localJson.file_name || localJson.release_name || "queued";
+      const placeholderUrl = (chosen && chosen.downloadUrl) || localJson.stream_url || localJson.streamUrl || "";
+      console.log(`[TreasureMaps] Still processing on TorBox — skipping upload, returning Downloading placeholder.`);
       return [{
         name: `TorBox · Downloading 0% · ${label}`,
         title: `TorBox · [0%] · ${label}`,
@@ -489,24 +777,71 @@ function getStreams(tmdbId, mediaType = "movie", season = null, episode = null) 
         quality: "Downloading (0%)",
         headers: STREAM_HEADERS,
         description: "Already in TorBox queue (not re-uploaded). Processing...",
-        provider: "torbox"
+        provider: "treasuremaps"
       }];
+    }
+
+    // 3. Not found locally, search TreasureMaps and upload the single best NZB via Worker (exactly once)
+    const searchData = yield searchTreasureMaps(tmdbId, mediaType, season, episode, settings);
+    const { results } = searchData;
+    const candidates = pickCandidateReleases(results, settings.languageMode);
+
+    if (!candidates || !candidates.length) {
+      console.warn("[TreasureMaps] No candidate releases found to upload.");
+      return [];
+    }
+
+    const chosen = candidates[0];
+
+    try {
+      const queueResult = yield queueNzbToTorBoxFromDevice(chosen.downloadUrl, chosen.releaseTitle, settings.treasureMapsApiKey, {
+        tmdbId,
+        mediaType,
+        season,
+        episode,
+        releaseTitle: chosen.releaseTitle,
+        workerUrl: settings.workerUrl
+      });
+
+      if (queueResult) {
+        // Briefly poll the Worker (read-only) to see if the file is already ready to stream.
+        // Tizen TVs are slower to report readiness — use more, longer polls (matches the old Tizen method).
+        const isTizen = isTizenRuntime();
+        const readyStream = yield pollWorkerForReady(cleanWorkerUrl, tmdbId, season, episode, isTizen ? 4 : 3, isTizen ? 2000 : 1500, mediaTitle);
+        if (readyStream) {
+          return readyStream;
+        }
+
+        return [{
+          name: `TorBox · Downloading 0% · ${chosen.releaseTitle}`,
+          title: `TorBox · [0%] · ${chosen.releaseTitle}`,
+          url: chosen.downloadUrl,
+          quality: "Downloading (0%)",
+          headers: STREAM_HEADERS,
+          description: "Submitted to TorBox queue via device download & upload. Processing...",
+          provider: "treasuremaps"
+        }];
+      }
+    } catch (err) {
+      console.error(`[TreasureMaps] Upload to TorBox failed (${chosen.releaseTitle}): ${err.message || err}`);
     }
 
     return [];
   });
 }
 
-function getSearchResults() {
+function getSearchResults(tmdbId, mediaType = "movie", season = null, episode = null) {
   return __async(this, null, function* () {
-    return [];
+    const { results } = yield searchTreasureMaps(tmdbId, mediaType, season, episode, getSettings());
+    return results;
   });
 }
 
 function onSettings() {
   return [
-    { type: "header", label: "TorBox Configuration" },
+    { type: "header", label: "Treasure Maps Configuration" },
     { type: "text", key: "tmdbApiKey", label: "TMDB API Key", placeholder: "Enter TMDB API key", description: "Used unless overridden by the in-code CODE_TMDB_API_KEY constant." },
+    { type: "text", key: "treasureMapsApiKey", label: "Treasure Maps API Key", placeholder: "Enter Treasure Maps API key", description: "Used unless overridden by the in-code CODE_TREASUREMAPS_API_KEY constant." },
     { type: "text", key: "workerUrl", label: "TorBox Worker URL", placeholder: "https://your-worker.workers.dev", description: "Cloudflare Worker URL handling lookups and relays. Used unless overridden by the in-code CODE_WORKER_URL constant." },
     { type: "text", key: "languageMode", label: "Language Mode", placeholder: "de_first (or de_only)", description: "Set to 'de_first' for German first, or 'de_only' for strictly German." },
     { type: "text", key: "chunkSizeKB", label: "Upload Chunk Size (KB)", placeholder: "350", description: "KB per chunk. 350 KB is the safe default (proven with Nuvio). Larger = fewer round trips but riskier; keep at 1024 or below." },
@@ -518,7 +853,7 @@ if (typeof globalThis !== "undefined") {
   globalThis.onSettings = onSettings;
   globalThis.getStreams = getStreams;
   globalThis.getSearchResults = getSearchResults;
-  globalThis.torbox = { getStreams, getSearchResults, onSettings, __get_scraper_id };
+  globalThis.treasuremaps = { getStreams, getSearchResults, onSettings, __get_scraper_id };
 }
 
 module.exports = { getStreams, getSearchResults, onSettings, __get_scraper_id };
